@@ -84,11 +84,12 @@ or plan-gated models appear without an extension release. OMP caches a good
 roster for two hours and retries a failed fetch after five minutes; until
 then the static list below stays in effect.
 
-Per card, OMP reads `capabilities` (chat, vision, reasoning) and
-`max_context_length` straight from the API. Display names, public list prices
-(notional spend — the plan covers the calls), and the thinking surface for
-known ids come from the static list; ids absent from it report a $0 cost
-because `/v1/models` carries no pricing.
+Per card, OMP reads `name`, `capabilities` (chat, vision, reasoning), and
+`max_context_length` straight from the API. Public list prices (notional
+spend — the plan covers the calls) and the thinking surface for known ids
+come from the static list; ids absent from it carry an all-zero rate card,
+which OMP treats as unknown pricing rather than free, because `/v1/models`
+carries no pricing.
 
 Static fallback snapshot (2026-12):
 

@@ -19,8 +19,9 @@
  *
  * The roster is live: with a signed-in key, OMP fetches the account's own
  * `GET /v1/models` through the `fetchDynamicModels` hook and maps each
- * chat-capable base card to a model. The static list below stays registered
- * as the fallback shown before `/login` or when the fetch fails.
+ * chat-capable base card to a model, taking its display name from the card's
+ * `name`. The static list below stays registered as the fallback shown before
+ * `/login` or when the fetch fails.
  */
 
 import type { ExtensionAPI, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
@@ -33,8 +34,9 @@ const MODEL_FETCH_TIMEOUT_MS = 10_000;
 // Fallbacks for catalog rows that omit the corresponding field.
 const DEFAULT_CONTEXT_WINDOW = 131072;
 const DEFAULT_MAX_TOKENS = 32768;
-// `/v1/models` carries no pricing; ids outside the static list report zero
-// rather than a wrong figure. The plan covers the calls either way.
+// `/v1/models` carries no pricing. An all-zero card with no declared
+// pricingStatus reads as "unknown price", not free, in OMP's catalog
+// (`getModelPricingStatus`); the plan covers the calls either way.
 const UNKNOWN_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 const BROWSER_AUTH_BASE_URL = "https://console.mistral.ai";
@@ -206,8 +208,9 @@ const MISTRAL_THINKING = {
 
 /**
  * Static roster, registered as the provider's fallback `models`. Also the
- * reviewed-metadata source for ids the live catalog returns: display name,
- * public list price, input modalities, and thinking surface for known models.
+ * reviewed-metadata source for ids the live catalog returns: public list
+ * price, input modalities, and thinking surface for known models. Display
+ * names come from the live card's `name`, not from here.
  */
 const STATIC_MODELS: ProviderModelConfig[] = [
 	{
@@ -323,7 +326,9 @@ function toModelConfig(row: Record<string, unknown>): ProviderModelConfig | null
 	const apiName = typeof row.name === "string" ? row.name.trim() : "";
 	const model: ProviderModelConfig = {
 		id,
-		name: known?.name ?? `${apiName || id} (subscription)`,
+		// The card's own `name` is the marketing display name (e.g. "Mistral
+		// Large 3"); fall back to the id, suffixed to mark the provider.
+		name: `${apiName || id} (subscription)`,
 		reasoning,
 		input: known?.input ?? (caps.vision === true ? TEXT_AND_IMAGE_INPUT : TEXT_INPUT),
 		cost: known?.cost ?? UNKNOWN_COST,

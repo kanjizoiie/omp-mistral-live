@@ -1,6 +1,6 @@
 <div align="center">
 
-# omp-mistral-subscription
+# omp-mistral-live
 
 **Use your Mistral Vibe subscription in [OMP](https://github.com/can1357/oh-my-pi).**
 
@@ -10,7 +10,7 @@ pay-as-you-go API credits.
 
 [![OMP extension](https://img.shields.io/badge/OMP-extension-8A2BE2)](https://github.com/can1357/oh-my-pi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Models: 8](https://img.shields.io/badge/models-8-blue)](#models)
+[![Models: live catalog](https://img.shields.io/badge/models-live%20catalog-blue)](#models)
 
 </div>
 
@@ -45,13 +45,13 @@ subscription the same way the official CLI does.
 **From this repository (recommended):**
 
 ```sh
-omp install https://github.com/Gauthier-Huguenin/omp-mistral-subscription
+omp install https://github.com/kanjizoiie/omp-mistral-live
 ```
 
 **Try it once without installing:**
 
 ```sh
-omp -e https://github.com/Gauthier-Huguenin/omp-mistral-subscription \
+omp -e https://github.com/kanjizoiie/omp-mistral-live \
     --model mistral-subscription/mistral-medium-2604
 ```
 
@@ -77,6 +77,21 @@ session plus a key revocation on the Mistral console.
 
 ## Models
 
+The roster is **live**: when signed in, OMP fetches your account's own
+`GET https://api.mistral.ai/v1/models` and registers every chat-capable base
+card it returns — skipping internal, deprecated, and fine-tuned cards — so new
+or plan-gated models appear without an extension release. OMP caches a good
+roster for two hours and retries a failed fetch after five minutes; until
+then the static list below stays in effect.
+
+Per card, OMP reads `capabilities` (chat, vision, reasoning) and
+`max_context_length` straight from the API. Display names, public list prices
+(notional spend — the plan covers the calls), and the thinking surface for
+known ids come from the static list; ids absent from it report a $0 cost
+because `/v1/models` carries no pricing.
+
+Static fallback snapshot (2026-12):
+
 | Model id | Name | Context | Reasoning | Images | $/M in, out |
 | --- | --- | --- | --- | --- | --- |
 | `mistral-medium-2604` | Mistral Medium 3.5 | 262k | yes | yes | 1.50, 7.50 |
@@ -88,16 +103,12 @@ session plus a key revocation on the Mistral console.
 | `ministral-3b-2512` | Ministral 3 3B | 131k | no | yes | 0.10, 0.10 |
 | `zai-glm-5-3` | Z.ai GLM 5.3 (hosted by Mistral) | 1M | yes | no | 1.40, 4.40 |
 
-Model ids and limits were read from the account's own
-`GET https://api.mistral.ai/v1/models` response and cross-checked against
-Mistral's models overview and pricing pages.
-
 Notes:
 
 - Costs are Mistral's public list prices, reported as a **notional** spend.
   The subscription plan covers these calls, so no invoice matches the figure.
-- `zai-glm-5-2` is intentionally absent: Mistral deprecated it on 2026-09-29
-  and removes it on 2026-10-31, replaced by GLM 5.3.
+- Deprecated cards (e.g. `zai-glm-5-2`, deprecated 2026-09-29) are skipped
+  automatically via the card's `deprecation` field.
 - No thinking surface is declared for `zai-glm-5-3`: Mistral documents no
   `reasoning_effort` control for it. The parameter is accepted by the API
   but its effect is unverified.

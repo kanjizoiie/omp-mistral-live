@@ -16,13 +16,26 @@
  * Model costs are Mistral's public list prices (USD per million tokens) for the
  * same models, so OMP reports a notional spend. The subscription plan covers
  * these calls, so no invoice matches the figure.
+ *
+ * The roster is live: with a signed-in key, OMP fetches the account's own
+ * `GET /v1/models` through the `fetchDynamicModels` hook and maps each
+ * chat-capable base card to a model. The static list below stays registered
+ * as the fallback shown before `/login` or when the fetch fails.
  */
 
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { createHash, randomBytes } from "node:crypto";
 
 const PROVIDER_ID = "mistral-subscription";
 const BASE_URL = "https://api.mistral.ai/v1";
+const MODELS_URL = `${BASE_URL}/models`;
+const MODEL_FETCH_TIMEOUT_MS = 10_000;
+// Fallbacks for catalog rows that omit the corresponding field.
+const DEFAULT_CONTEXT_WINDOW = 131072;
+const DEFAULT_MAX_TOKENS = 32768;
+// `/v1/models` carries no pricing; ids outside the static list report zero
+// rather than a wrong figure. The plan covers the calls either way.
+const UNKNOWN_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 const BROWSER_AUTH_BASE_URL = "https://console.mistral.ai";
 const BROWSER_AUTH_API_BASE_URL = "https://console.mistral.ai/api";
@@ -182,14 +195,171 @@ const mistralOAuth = {
 	},
 };
 
-const TEXT_AND_IMAGE_INPUT = ["text", "image"];
-const TEXT_INPUT = ["text"];
+const TEXT_AND_IMAGE_INPUT: ("text" | "image")[] = ["text", "image"];
+const TEXT_INPUT: ("text" | "image")[] = ["text"];
 // Mistral accepts reasoning_effort values "none" and "high" only.
 const MISTRAL_THINKING = {
 	mode: "effort",
 	efforts: ["low", "medium", "high", "xhigh"],
 	effortMap: { low: "none", medium: "high", high: "high", xhigh: "high" },
-};
+} as NonNullable<ProviderModelConfig["thinking"]>;
+
+/**
+ * Static roster, registered as the provider's fallback `models`. Also the
+ * reviewed-metadata source for ids the live catalog returns: display name,
+ * public list price, input modalities, and thinking surface for known models.
+ */
+const STATIC_MODELS: ProviderModelConfig[] = [
+	{
+		id: "mistral-medium-2604",
+		name: "Mistral Medium 3.5 (subscription)",
+		reasoning: true,
+		thinking: MISTRAL_THINKING,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "mistral-small-latest",
+		name: "Mistral Small 4 (subscription)",
+		reasoning: true,
+		thinking: MISTRAL_THINKING,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.15, output: 0.6, cacheRead: 0.015, cacheWrite: 0 },
+		contextWindow: 256000,
+		maxTokens: 32768,
+	},
+	{
+		id: "mistral-large-latest",
+		name: "Mistral Large 3 (subscription)",
+		reasoning: false,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.5, output: 1.5, cacheRead: 0.05, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "devstral-medium-latest",
+		name: "Devstral 2 (subscription)",
+		reasoning: false,
+		input: TEXT_INPUT,
+		cost: { input: 0.4, output: 2, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "ministral-14b-2512",
+		name: "Ministral 3 14B (subscription)",
+		reasoning: false,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.2, output: 0.2, cacheRead: 0.02, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "ministral-8b-2512",
+		name: "Ministral 3 8B (subscription)",
+		reasoning: false,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.15, output: 0.15, cacheRead: 0.015, cacheWrite: 0 },
+		contextWindow: 131072,
+		maxTokens: 32768,
+	},
+	{
+		id: "ministral-3b-2512",
+		name: "Ministral 3 3B (subscription)",
+		reasoning: false,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.1, output: 0.1, cacheRead: 0.01, cacheWrite: 0 },
+		contextWindow: 131072,
+		maxTokens: 32768,
+	},
+	// Z.ai models hosted by Mistral (owned_by mistralai, billing_model_name
+	// zai-glm-*). No thinking surface is declared: Mistral exposes no
+	// documented reasoning_effort control for them. Deprecated cards such as
+	// zai-glm-5-2 are filtered out of the live roster automatically.
+	{
+		id: "zai-glm-5-3",
+		name: "Z.ai GLM 5.3 via Mistral (subscription)",
+		reasoning: true,
+		input: TEXT_INPUT,
+		cost: { input: 1.4, output: 4.4, cacheRead: 0.14, cacheWrite: 0 },
+		contextWindow: 1048576,
+		maxTokens: 32768,
+	},
+];
+
+/** Map one `/v1/models` card to a provider model; null when it is not a chat model. */
+function toModelConfig(row: Record<string, unknown>): ProviderModelConfig | null {
+	const id = typeof row.id === "string" && row.id.length > 0 ? row.id : null;
+	if (!id) return null;
+	// Only base cards answer on the chat endpoint; fine-tuned and internal
+	// cards do not, and deprecated cards are on their way out.
+	if (row.type !== undefined && row.type !== "base") return null;
+	if (row.internal === true) return null;
+	if (typeof row.deprecation === "string" && row.deprecation.length > 0) return null;
+	if (typeof row.capabilities !== "object" || row.capabilities === null || Array.isArray(row.capabilities)) {
+		return null;
+	}
+	const caps = row.capabilities as Record<string, unknown>;
+	if (caps.completion_chat !== true) return null;
+
+	const known = STATIC_MODELS.find(model => model.id === id);
+	const reasoning = known ? known.reasoning === true : caps.reasoning === true;
+	const reportedContext = row.max_context_length;
+	const contextWindow =
+		typeof reportedContext === "number" && Number.isFinite(reportedContext) && reportedContext > 0
+			? Math.floor(reportedContext)
+			: DEFAULT_CONTEXT_WINDOW;
+	const reportedMaxOut = row.max_output_tokens;
+	const maxTokens = Math.min(
+		known?.maxTokens ??
+			(typeof reportedMaxOut === "number" && Number.isFinite(reportedMaxOut) && reportedMaxOut > 0
+				? Math.floor(reportedMaxOut)
+				: DEFAULT_MAX_TOKENS),
+		contextWindow,
+	);
+	const apiName = typeof row.name === "string" ? row.name.trim() : "";
+	const model: ProviderModelConfig = {
+		id,
+		name: known?.name ?? `${apiName || id} (subscription)`,
+		reasoning,
+		input: known?.input ?? (caps.vision === true ? TEXT_AND_IMAGE_INPUT : TEXT_INPUT),
+		cost: known?.cost ?? UNKNOWN_COST,
+		contextWindow,
+		maxTokens,
+	};
+	const thinking = known ? known.thinking : reasoning ? MISTRAL_THINKING : undefined;
+	if (thinking) model.thinking = thinking;
+	return model;
+}
+
+/**
+ * Live roster for OMP's `fetchDynamicModels` hook: the account's own
+ * `GET /v1/models`, so newly released or plan-gated models appear without an
+ * extension release. OMP caches a successful roster for two hours and retries
+ * a failed one after five minutes; throwing (not signed in, HTTP or parse
+ * error, empty roster) leaves the static fallback in place.
+ */
+async function fetchLiveModels(apiKey: string | undefined): Promise<readonly ProviderModelConfig[]> {
+	if (!apiKey) throw new Error(`${PROVIDER_ID}: not signed in, keeping the static model list`);
+	const message = "Failed to fetch the Mistral model catalog";
+	const response = await fetch(MODELS_URL, {
+		headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+		signal: AbortSignal.timeout(MODEL_FETCH_TIMEOUT_MS),
+	});
+	const payload = asRecord(await readJson(response, message), message);
+	if (!Array.isArray(payload.data)) throw new Error(`${message}: response is missing "data"`);
+	const models: ProviderModelConfig[] = [];
+	for (const row of payload.data) {
+		if (typeof row !== "object" || row === null || Array.isArray(row)) continue;
+		const model = toModelConfig(row as Record<string, unknown>);
+		if (model) models.push(model);
+	}
+	if (models.length === 0) throw new Error(`${message}: no chat models in the response`);
+	return models;
+}
 
 export default function mistralSubscription(pi: ExtensionAPI) {
 	pi.registerProvider(PROVIDER_ID, {
@@ -197,94 +367,15 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 		api: "openai-completions",
 		authHeader: true,
 		oauth: mistralOAuth,
-		models: [
-			{
-				id: "mistral-medium-2604",
-				name: "Mistral Medium 3.5 (subscription)",
-				reasoning: true,
-				thinking: MISTRAL_THINKING,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
-				contextWindow: 262144,
-				maxTokens: 32768,
-			},
-			{
-				id: "mistral-small-latest",
-				name: "Mistral Small 4 (subscription)",
-				reasoning: true,
-				thinking: MISTRAL_THINKING,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.15, output: 0.6, cacheRead: 0.015, cacheWrite: 0 },
-				contextWindow: 256000,
-				maxTokens: 32768,
-			},
-			{
-				id: "mistral-large-latest",
-				name: "Mistral Large 3 (subscription)",
-				reasoning: false,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.5, output: 1.5, cacheRead: 0.05, cacheWrite: 0 },
-				contextWindow: 262144,
-				maxTokens: 32768,
-			},
-			{
-				id: "devstral-medium-latest",
-				name: "Devstral 2 (subscription)",
-				reasoning: false,
-				input: TEXT_INPUT,
-				cost: { input: 0.4, output: 2, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 262144,
-				maxTokens: 32768,
-			},
-			{
-				id: "ministral-14b-2512",
-				name: "Ministral 3 14B (subscription)",
-				reasoning: false,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.2, output: 0.2, cacheRead: 0.02, cacheWrite: 0 },
-				contextWindow: 262144,
-				maxTokens: 32768,
-			},
-			{
-				id: "ministral-8b-2512",
-				name: "Ministral 3 8B (subscription)",
-				reasoning: false,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.15, output: 0.15, cacheRead: 0.015, cacheWrite: 0 },
-				contextWindow: 131072,
-				maxTokens: 32768,
-			},
-			{
-				id: "ministral-3b-2512",
-				name: "Ministral 3 3B (subscription)",
-				reasoning: false,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.1, output: 0.1, cacheRead: 0.01, cacheWrite: 0 },
-				contextWindow: 131072,
-				maxTokens: 32768,
-			},
-			// Z.ai models hosted by Mistral (owned_by mistralai, billing_model_name
-			// zai-glm-*). No thinking surface is declared: Mistral exposes no
-			// documented reasoning_effort control for them. zai-glm-5-2 is not
-			// listed: deprecated since 2026-09-29, removed 2026-10-31, superseded
-			// by GLM 5.3.
-			{
-				id: "zai-glm-5-3",
-				name: "Z.ai GLM 5.3 via Mistral (subscription)",
-				reasoning: true,
-				input: TEXT_INPUT,
-				cost: { input: 1.4, output: 4.4, cacheRead: 0.14, cacheWrite: 0 },
-				contextWindow: 1048576,
-				maxTokens: 32768,
-			},
-		],
+		models: STATIC_MODELS,
+		fetchDynamicModels: fetchLiveModels,
 	});
 
 	pi.registerCommand("mistral-subscription-status", {
 		description: "Show how the Mistral subscription provider is configured",
 		handler: async (_args, ctx) => {
 			ctx.ui.notify(
-				`${PROVIDER_ID}: browser sign-in on console.mistral.ai, models served from ${BASE_URL} over openai-completions.`,
+				`${PROVIDER_ID}: browser sign-in on console.mistral.ai, models served from ${BASE_URL} over openai-completions; roster live from GET ${MODELS_URL} when signed in, static fallback otherwise.`,
 				"info",
 			);
 		},
